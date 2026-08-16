@@ -1,0 +1,55 @@
+import faiss
+import numpy as np
+
+
+class VectorIndex:
+
+    def __init__(self):
+        self.index = None
+
+    def build(self, embeddings):
+
+        embeddings = np.asarray(
+            embeddings,
+            dtype="float32"
+        )
+
+        self.index = faiss.IndexFlatIP(
+            embeddings.shape[1]
+        )
+
+        self.index.add(embeddings)
+
+    def save(self, path):
+
+        faiss.write_index(
+            self.index,
+            str(path)
+        )
+
+    def load(self, path):
+
+        self.index = faiss.read_index(
+            str(path)
+        )
+
+    def search(self, query_embedding, k=5):
+
+        query_embedding = np.asarray(
+            query_embedding,
+            dtype="float32"
+        )
+
+        return self.index.search(
+            query_embedding,
+            k
+        )
+
+    def add(self, embeddings):
+
+        embeddings = np.asarray(
+            embeddings,
+            dtype="float32"
+        )
+
+        self.index.add(embeddings)
