@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import os
 
 from zotero_search.collection import Collection
 from zotero_search.embedder import Embedder
@@ -9,6 +10,41 @@ from zotero_search.vector_index import VectorIndex
 COLLECTION_PATH = Path("collection")
 DATA_PATH = "data"
 
+def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backend="local"):
+    collection = Collection(data_dir)
+
+    if (Path("collection") / "chunks.json").exists():
+        collection.load("collection")
+
+    new_chunks = collection.build()
+
+    if not new_chunks:
+        return {
+            "papers": len(collection.papers),
+            "chunks": len(collection.chunks),
+            "new_chunks": 0,
+        }
+
+    embedder = Embedder(model_name=model_name, backend=backend)
+    new_embeddings = embedder.encode(new_chunks)
+
+    index = VectorIndex()
+    index_path = Path("collection/index.faiss")
+
+    if index_path.exists():
+        index.load(index_path)
+        index.add(new_embeddings)
+    else:
+        index.build(new_embeddings)
+
+    collection.save("collection")
+    index.save(index_path)
+
+    return {
+        "papers": len(collection.papers),
+        "chunks": len(collection.chunks),
+        "new_chunks": len(new_chunks),
+    }
 
 if __name__ == "__main__":
 
@@ -58,7 +94,10 @@ if __name__ == "__main__":
     # Create embeddings
     # -------------------------
 
-    embedder = Embedder()
+    embedder = Embedder(
+    backend=os.getenv("ZOTERO_EMBEDDER_BACKEND", "local"),
+    model_name=os.getenv("ZOTERO_EMBEDDER_MODEL", "BAAI/bge-large-en-v1.5")
+)
 
     new_embeddings = embedder.encode(
         new_chunks

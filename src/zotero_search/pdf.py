@@ -60,7 +60,7 @@ class PDF:
 
             # Stop at References
             if started and re.search(
-                r"\breferences\b",
+                r"\b(references|bibliography|works cited)\b",
                 text,
                 re.IGNORECASE
             ):
