@@ -40,6 +40,14 @@ def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backe
     collection.save("collection")
     index.save(index_path)
 
+    metadata = {
+        "embedding_model": embedder.model_name,
+        "embedding_dimension": int(new_embeddings.shape[1]),
+        "normalized": True,
+    }
+    with open(Path("collection") / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+
     return {
         "papers": len(collection.papers),
         "chunks": len(collection.chunks),

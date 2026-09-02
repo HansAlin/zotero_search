@@ -7,7 +7,6 @@ from zotero_search.chunker import Chunker
 
 
 class Collection:
-
     def __init__(self, folder, max_words=400):
 
         self.folder = Path(folder)
@@ -21,7 +20,6 @@ class Collection:
         sha1 = hashlib.sha1()
 
         with open(path, "rb") as f:
-
             while chunk := f.read(8192):
                 sha1.update(chunk)
 
@@ -35,20 +33,10 @@ class Collection:
 
         folder = Path(folder)
 
-        with open(
-            folder / "papers.json",
-            "r",
-            encoding="utf-8"
-        ) as f:
-
+        with open(folder / "papers.json", "r", encoding="utf-8") as f:
             self.papers = json.load(f)
 
-        with open(
-            folder / "chunks.json",
-            "r",
-            encoding="utf-8"
-        ) as f:
-
+        with open(folder / "chunks.json", "r", encoding="utf-8") as f:
             self.chunks = json.load(f)
 
     # --------------------------------------------------
@@ -60,17 +48,11 @@ class Collection:
         new_chunks = []
 
         # IDs of papers already in collection
-        existing_paper_ids = {
-            paper["paper_id"]
-            for paper in self.papers
-        }
+        existing_paper_ids = {paper["paper_id"] for paper in self.papers}
 
-        pdf_files = sorted(
-            self.folder.glob("*.pdf")
-        )
+        pdf_files = sorted(self.folder.rglob("*.pdf"))
 
         for path in pdf_files:
-
             paper_id = self.create_paper_id(path)
 
             # ------------------------------------------
@@ -78,16 +60,11 @@ class Collection:
             # ------------------------------------------
 
             if paper_id in existing_paper_ids:
-
-                print(
-                    f"Already indexed: {path.name}"
-                )
+                print(f"Already indexed: {path.name}")
 
                 continue
 
-            print(
-                f"Processing new paper: {path.name}"
-            )
+            print(f"Processing new paper: {path.name}")
 
             # ------------------------------------------
             # Read PDF
@@ -105,20 +82,17 @@ class Collection:
             # Store paper
             # ------------------------------------------
 
-            self.papers.append({
-                "paper_id": paper_id,
-                "name": path.stem,
-                "path": str(path)
-            })
+            pdf_title = PDF(path).title()
+
+            self.papers.append(
+                {"paper_id": paper_id, "name": pdf_title, "path": str(path)}
+            )
 
             # ------------------------------------------
             # Create chunks
             # ------------------------------------------
 
-            chunks = self.chunker.create_chunks(
-                blocks,
-                paper_id
-            )
+            chunks = self.chunker.create_chunks(blocks, paper_id)
 
             # ------------------------------------------
             # Add to collection
@@ -147,40 +121,25 @@ class Collection:
 
         # Global IDs
         for chunk_id, chunk in enumerate(self.chunks):
-
             chunk["chunk_id"] = chunk_id
 
         # Neighbours within same paper
         for i, chunk in enumerate(self.chunks):
-
             # Previous
-            if (
-                i > 0
-                and self.chunks[i - 1]["paper_id"]
-                    == chunk["paper_id"]
-            ):
-
-                chunk["previous_chunk_id"] = (
-                    self.chunks[i - 1]["chunk_id"]
-                )
+            if i > 0 and self.chunks[i - 1]["paper_id"] == chunk["paper_id"]:
+                chunk["previous_chunk_id"] = self.chunks[i - 1]["chunk_id"]
 
             else:
-
                 chunk["previous_chunk_id"] = None
 
             # Next
             if (
                 i < len(self.chunks) - 1
-                and self.chunks[i + 1]["paper_id"]
-                    == chunk["paper_id"]
+                and self.chunks[i + 1]["paper_id"] == chunk["paper_id"]
             ):
-
-                chunk["next_chunk_id"] = (
-                    self.chunks[i + 1]["chunk_id"]
-                )
+                chunk["next_chunk_id"] = self.chunks[i + 1]["chunk_id"]
 
             else:
-
                 chunk["next_chunk_id"] = None
 
     # --------------------------------------------------
@@ -191,33 +150,10 @@ class Collection:
 
         folder = Path(folder)
 
-        folder.mkdir(
-            parents=True,
-            exist_ok=True
-        )
+        folder.mkdir(parents=True, exist_ok=True)
 
-        with open(
-            folder / "chunks.json",
-            "w",
-            encoding="utf-8"
-        ) as f:
+        with open(folder / "chunks.json", "w", encoding="utf-8") as f:
+            json.dump(self.chunks, f, ensure_ascii=False, indent=2)
 
-            json.dump(
-                self.chunks,
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
-
-        with open(
-            folder / "papers.json",
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            json.dump(
-                self.papers,
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
+        with open(folder / "papers.json", "w", encoding="utf-8") as f:
+            json.dump(self.papers, f, ensure_ascii=False, indent=2)

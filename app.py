@@ -1,3 +1,11 @@
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
 import streamlit as st
 from zotero_search.build import build_collection
 from zotero_search.main import search_collection
@@ -15,9 +23,7 @@ tab1, tab2 = st.tabs(["Build", "Search"])
 with tab1:
     selected_model = st.selectbox("Embedding model", model_options)
     pdf_path = st.text_input(
-        "PDF folder",
-        value="data",
-        help="Folder containing the PDF files to index"
+        "PDF folder", value="data", help="Folder containing the PDF files to index"
     )
 
     if st.button("Build / update collection"):
@@ -28,17 +34,21 @@ with tab1:
                 backend="local",
             )
 
-        st.success(
-            f"Indexed {result['papers']} papers and {result['chunks']} chunks"
-        )
+        st.success(f"Indexed {result['papers']} papers and {result['chunks']} chunks")
 
 with tab2:
     query = st.text_input("Ask a question")
     if query:
-        results = search_collection(query, k=5)
+        try:
+            results = search_collection(query, k=5)
+        except RuntimeError as exc:
+            st.error(str(exc))
+            results = []
 
         if not results:
-            st.warning("No results found.")
+            st.warning(
+                "No collection built yet. Use the Build tab to index your PDFs first."
+            )
         else:
             for i, result in enumerate(results, start=1):
                 st.markdown(f"### Result {i}")
