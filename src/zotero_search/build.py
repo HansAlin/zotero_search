@@ -42,6 +42,7 @@ def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backe
 
     metadata = {
         "embedding_model": embedder.model_name,
+        "backend": backend,
         "embedding_dimension": int(new_embeddings.shape[1]),
         "normalized": True,
     }
@@ -162,6 +163,7 @@ if __name__ == "__main__":
 
     metadata = {
         "embedding_model": embedder.model_name,
+        "backend": backend,
         "embedding_dimension": int(
             new_embeddings.shape[1]
         ),

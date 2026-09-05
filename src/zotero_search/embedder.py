@@ -1,6 +1,9 @@
 import os
 import numpy as np
-from sentence_transformers import SentenceTransformer
+
+from dotenv import load_dotenv
+
+load_dotenv()  # reads the .env file
 
 try:
     from openai import OpenAI
@@ -19,6 +22,7 @@ class Embedder:
         self.model_name = model_name
 
         if self.backend == "local":
+            from sentence_transformers import SentenceTransformer
             self.model = SentenceTransformer(model_name)
 
         elif self.backend == "mistral":
@@ -39,12 +43,27 @@ class Embedder:
             )
             self.model_name = model_name
 
+        elif self.backend == "greenpt":
+            if OpenAI is None:
+                raise RuntimeError("Install openai to use GreenPT embeddings.")
+            self.client = OpenAI(
+                api_key=os.environ["GREENPT_API_KEY"],
+                base_url=os.environ.get(
+                    "GREENPT_BASE_URL",
+                    "https://api.greenpt.ai/v1"
+                ),
+            )
+            self.model_name = model_name
+
         else:
             raise ValueError(f"Unknown embedding backend: {self.backend}")
 
-    def encode(self, chunks):
-        texts = [chunk["text"] for chunk in chunks]
-
+    def encode(self, chunks_or_texts):
+        if isinstance(chunks_or_texts[0], dict):
+            texts = [chunk["text"] for chunk in chunks_or_texts]
+        else:
+            texts = list(chunks_or_texts)
+            
         if self.backend == "local":
             embeddings = self.model.encode(
                 texts,
@@ -62,6 +81,14 @@ class Embedder:
             return np.asarray(embeddings, dtype="float32")
 
         if self.backend == "nebius":
+            resp = self.client.embeddings.create(
+                model=self.model_name,
+                input=texts,
+            )
+            embeddings = [item.embedding for item in resp.data]
+            return np.asarray(embeddings, dtype="float32")
+
+        if self.backend == "greenpt":
             resp = self.client.embeddings.create(
                 model=self.model_name,
                 input=texts,

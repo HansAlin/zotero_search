@@ -87,3 +87,4 @@ collection/
 .mypy_cache/
 .pyre/
 
+.aider*
