@@ -10,11 +10,28 @@ from zotero_search.vector_index import VectorIndex
 COLLECTION_PATH = Path("collection")
 DATA_PATH = "data"
 
-def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backend="local"):
+
+def build_collection(
+    data_dir="data", model_name="BAAI/bge-small-en-v1.5", backend="local"
+):
     collection = Collection(data_dir)
 
     if (Path("collection") / "chunks.json").exists():
         collection.load("collection")
+
+    # ------------------------------------------------
+    # Remove papers whose PDFs were deleted
+    # ------------------------------------------------
+
+    removed_paper_ids, removed_chunk_positions = collection.prune(data_dir)
+
+    index = VectorIndex()
+    index_path = Path("collection/index.faiss")
+
+    if removed_paper_ids and index_path.exists():
+        index.load(index_path)
+        index.remove(removed_chunk_positions)
+        index.save(index_path)
 
     new_chunks = collection.build()
 
@@ -26,16 +43,16 @@ def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backe
         }
 
     embedder = Embedder(model_name=model_name, backend=backend)
-    new_embeddings = embedder.encode(new_chunks)
 
-    index = VectorIndex()
-    index_path = Path("collection/index.faiss")
+    if new_chunks:
+        new_embeddings = embedder.encode(new_chunks)
 
-    if index_path.exists():
-        index.load(index_path)
-        index.add(new_embeddings)
-    else:
+    if not index_path.exists():
+        if not new_chunks:
+            raise RuntimeError("No collection found and no new papers to index.")
         index.build(new_embeddings)
+    elif new_chunks:
+        index.add(new_embeddings)
 
     collection.save("collection")
     index.save(index_path)
@@ -55,8 +72,8 @@ def build_collection(data_dir="data", model_name="BAAI/bge-small-en-v1.5", backe
         "new_chunks": len(new_chunks),
     }
 
-if __name__ == "__main__":
 
+if __name__ == "__main__":
     # -------------------------
     # Load existing collection
     # -------------------------
@@ -64,12 +81,9 @@ if __name__ == "__main__":
     collection = Collection(DATA_PATH)
 
     if (COLLECTION_PATH / "chunks.json").exists():
-
         print("Loading existing collection...")
 
-        collection.load(
-            COLLECTION_PATH
-        )
+        collection.load(COLLECTION_PATH)
 
     # -------------------------
     # Find new papers
@@ -77,24 +91,17 @@ if __name__ == "__main__":
 
     new_chunks = collection.build()
 
-    print(
-        f"Papers: {len(collection.papers)}"
-    )
+    print(f"Papers: {len(collection.papers)}")
 
-    print(
-        f"Chunks: {len(collection.chunks)}"
-    )
+    print(f"Chunks: {len(collection.chunks)}")
 
-    print(
-        f"New chunks: {len(new_chunks)}"
-    )
+    print(f"New chunks: {len(new_chunks)}")
 
     # -------------------------
     # Nothing new
     # -------------------------
 
     if not new_chunks:
-
         print("No new papers found.")
 
         exit()
@@ -104,18 +111,13 @@ if __name__ == "__main__":
     # -------------------------
 
     embedder = Embedder(
-    backend=os.getenv("ZOTERO_EMBEDDER_BACKEND", "local"),
-    model_name=os.getenv("ZOTERO_EMBEDDER_MODEL", "BAAI/bge-large-en-v1.5")
-)
-
-    new_embeddings = embedder.encode(
-        new_chunks
+        backend=os.getenv("ZOTERO_EMBEDDER_BACKEND", "local"),
+        model_name=os.getenv("ZOTERO_EMBEDDER_MODEL", "BAAI/bge-large-en-v1.5"),
     )
 
-    print(
-        f"New embedding shape: "
-        f"{new_embeddings.shape}"
-    )
+    new_embeddings = embedder.encode(new_chunks)
+
+    print(f"New embedding shape: {new_embeddings.shape}")
 
     # -------------------------
     # Load or create FAISS index
@@ -123,39 +125,27 @@ if __name__ == "__main__":
 
     index = VectorIndex()
 
-    index_path = (
-        COLLECTION_PATH / "index.faiss"
-    )
+    index_path = COLLECTION_PATH / "index.faiss"
 
     if index_path.exists():
-
         print("Loading existing FAISS index...")
 
         index.load(index_path)
 
-        index.add(
-            new_embeddings
-        )
+        index.add(new_embeddings)
 
     else:
-
         print("Creating new FAISS index...")
 
-        index.build(
-            new_embeddings
-        )
+        index.build(new_embeddings)
 
     # -------------------------
     # Save collection
     # -------------------------
 
-    collection.save(
-        COLLECTION_PATH
-    )
+    collection.save(COLLECTION_PATH)
 
-    index.save(
-        index_path
-    )
+    index.save(index_path)
 
     # -------------------------
     # Save metadata
@@ -163,29 +153,14 @@ if __name__ == "__main__":
 
     metadata = {
         "embedding_model": embedder.model_name,
-        "backend": backend,
-        "embedding_dimension": int(
-            new_embeddings.shape[1]
-        ),
+        "backend": os.getenv("ZOTERO_EMBEDDER_BACKEND", "local"),
+        "embedding_dimension": int(new_embeddings.shape[1]),
         "normalized": True,
-        "num_papers": len(
-            collection.papers
-        ),
-        "num_chunks": len(
-            collection.chunks
-        )
+        "num_papers": len(collection.papers),
+        "num_chunks": len(collection.chunks),
     }
 
-    with open(
-        COLLECTION_PATH / "metadata.json",
-        "w",
-        encoding="utf-8"
-    ) as f:
-
-        json.dump(
-            metadata,
-            f,
-            indent=2
-        )
+    with open(COLLECTION_PATH / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
 
     print("Collection saved.")

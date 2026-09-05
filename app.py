@@ -44,7 +44,8 @@ class PaperPDFHandler(SimpleHTTPRequestHandler):
                 path = Path(paper["path"])
                 if not path.is_absolute():
                     path = ROOT / path
-                by_id[paper["paper_id"]] = str(path)
+                if os.path.isfile(path):
+                    by_id[paper["paper_id"]] = str(path)
             cls._cache.update(mtime=mtime, by_id=by_id)
         return cls._cache["by_id"]
 
@@ -103,11 +104,7 @@ model_options_by_backend = {
     ],
 }
 
-location_option = [
-    "local",
-    "mistral",
-    "nebius",
-    "greenpt"]
+location_option = ["local", "mistral", "nebius", "greenpt"]
 
 tab1, tab2 = st.tabs(["Build", "Search"])
 
@@ -145,26 +142,25 @@ with tab2:
                 "No collection built yet. Use the Build tab to index your PDFs first."
             )
         else:
+            available_pdfs = PaperPDFHandler.paper_paths()
             for i, result in enumerate(results, start=1):
                 pages = result.get("pages") or []
+                paper_id = result.get("paper_id")
 
-                if PDF_BASE_URL and result.get("paper_id"):
+                if PDF_BASE_URL and paper_id in available_pdfs:
                     first_page = pages[0] if pages else 1
-                    url = paper_url(PDF_BASE_URL, result["paper_id"], first_page)
-                    title = html.escape(result["paper"])
-                    st.markdown(
-                        f'### <a href="{url}" target="_blank">'
-                        f"Result {i}: {title}</a>",
-                        unsafe_allow_html=True,
-                    )
-                    page_links = " · ".join(
-                        f'<a href="{paper_url(PDF_BASE_URL, result["paper_id"], p)}" '
-                        f'target="_blank">p.{p}</a>'
-                        for p in pages
-                    )
-                    st.markdown(f"Pages: {page_links}", unsafe_allow_html=True)
+                    url = paper_url(PDF_BASE_URL, paper_id, first_page)
+                    title = result["paper"]
+                    st.markdown(f"[Result {i}: {title}]({url})")
+
+                    if pages:
+                        page_links = " · ".join(
+                            f"[p.{page}]({paper_url(PDF_BASE_URL, paper_id, page)})"
+                            for page in pages
+                        )
+                        st.markdown(page_links)
                 else:
-                    st.markdown(f"### Result {i}")
+                    st.markdown(f"### Result {i}: {html.escape(result['paper'])}")
                     st.write(f"Paper: {result['paper']}")
                     st.write(f"Pages: {pages}")
 

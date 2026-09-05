@@ -40,6 +40,47 @@ class Collection:
             self.chunks = json.load(f)
 
     # --------------------------------------------------
+    # Remove papers whose PDFs no longer exist
+    # --------------------------------------------------
+
+    def prune(self, data_dir=None):
+
+        if data_dir is not None:
+            self.folder = Path(data_dir)
+
+        removed_paper_ids = []
+        kept_papers = []
+
+        for paper in self.papers:
+            path = paper.get("path")
+
+            if path and Path(path).exists():
+                kept_papers.append(paper)
+
+            else:
+                removed_paper_ids.append(paper["paper_id"])
+
+        if not removed_paper_ids:
+            return [], []
+
+        self.papers = kept_papers
+
+        removed_chunk_positions = []
+        kept_chunks = []
+
+        for position, chunk in enumerate(self.chunks):
+            if chunk["paper_id"] in removed_paper_ids:
+                removed_chunk_positions.append(position)
+
+            else:
+                kept_chunks.append(chunk)
+
+        self.chunks = kept_chunks
+        self._assign_chunk_ids()
+
+        return removed_paper_ids, removed_chunk_positions
+
+    # --------------------------------------------------
     # Build / add new papers
     # --------------------------------------------------
 
