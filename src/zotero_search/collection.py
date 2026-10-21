@@ -1,42 +1,53 @@
 from pathlib import Path
 import hashlib
+import fnmatch
 import json
+import os
+from pathspec import GitIgnoreSpec
 
 from zotero_search.pdf import PDF
 from zotero_search.chunker import Chunker
+from zotero_search.text_chunkers import chunk_code, chunk_markdown
+
+IGNORED_SOURCE_DIRS = {
+    ".git",
+    ".hg",
+    ".mypy_cache",
+    ".next",
+    ".pytest_cache",
+    ".tox",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+}
 
 
 class Collection:
-    def __init__(self, folder, max_words=400):
-
+    def __init__(self, folder, max_words=400, source="pdfs", globs=None):
         self.folder = Path(folder)
         self.chunker = Chunker(max_words)
+        self.source = source
+        self.globs = globs or ["*.pdf"]
 
-        self.papers = []
+        self.papers = []  # "papers" kept as name for backward compat
         self.chunks = []
 
     def create_paper_id(self, path):
-
         sha1 = hashlib.sha1()
-
         with open(path, "rb") as f:
             while chunk := f.read(8192):
                 sha1.update(chunk)
-
         return sha1.hexdigest()[:12]
 
-    # --------------------------------------------------
-    # Load existing collection
-    # --------------------------------------------------
-
     def load(self, folder):
-
         folder = Path(folder)
-
-        with open(folder / "papers.json", "r", encoding="utf-8") as f:
+        with open(folder / "papers.json", encoding="utf-8") as f:
             self.papers = json.load(f)
-
-        with open(folder / "chunks.json", "r", encoding="utf-8") as f:
+        with open(folder / "chunks.json", encoding="utf-8") as f:
             self.chunks = json.load(f)
 
     # --------------------------------------------------
@@ -85,74 +96,109 @@ class Collection:
     # --------------------------------------------------
 
     def build(self):
-
         new_chunks = []
-
-        # IDs of papers already in collection
         existing_paper_ids = {paper["paper_id"] for paper in self.papers}
 
-        pdf_files = sorted(self.folder.rglob("*.pdf"))
+        files = self._source_files()
 
-        for path in pdf_files:
+        for path in files:
             paper_id = self.create_paper_id(path)
 
-            # ------------------------------------------
-            # Skip papers already indexed
-            # ------------------------------------------
-
             if paper_id in existing_paper_ids:
-                print(f"Already indexed: {path.name}")
+                continue  # already indexed
 
-                continue
+            # --- per-filetype pipeline -----------------
+            if path.suffix.lower() == ".pdf":
+                pdf = PDF(path)
+                document = pdf.reader()
+                blocks = pdf.extract_main_text(pdf.text_extractor(document))
+                name = PDF(path).title()
+                chunks = self.chunker.create_chunks(blocks, paper_id)
+            elif path.suffix.lower() in {
+                ".py",
+                ".js",
+                ".ts",
+                ".c",
+                ".cc",
+                ".cpp",
+                ".cxx",
+                ".h",
+                ".hh",
+                ".hpp",
+                ".hxx",
+                ".java",
+                ".go",
+            }:
+                name, chunks = chunk_code(path, paper_id)
+            else:  # .md, .txt
+                name, chunks = chunk_markdown(path, paper_id)
 
-            print(f"Processing new paper: {path.name}")
+            # Tag every chunk with source metadata (used for scoping + UI)
+            for chunk in chunks:
+                chunk["folder"] = self.source
+                chunk["filetype"] = path.suffix.lstrip(".").lower()
 
-            # ------------------------------------------
-            # Read PDF
-            # ------------------------------------------
-
-            pdf = PDF(path)
-
-            document = pdf.reader()
-
-            blocks = pdf.text_extractor(document)
-
-            blocks = pdf.extract_main_text(blocks)
-
-            # ------------------------------------------
-            # Store paper
-            # ------------------------------------------
-
-            pdf_title = PDF(path).title()
-
-            self.papers.append(
-                {"paper_id": paper_id, "name": pdf_title, "path": str(path)}
-            )
-
-            # ------------------------------------------
-            # Create chunks
-            # ------------------------------------------
-
-            chunks = self.chunker.create_chunks(blocks, paper_id)
-
-            # ------------------------------------------
-            # Add to collection
-            # ------------------------------------------
-
+            self.papers.append({"paper_id": paper_id, "name": name, "path": str(path)})
             self.chunks.extend(chunks)
-
-            # Keep track of only NEW chunks
             new_chunks.extend(chunks)
-
             existing_paper_ids.add(paper_id)
 
-        # ----------------------------------------------
-        # Reassign chunk IDs
-        # ----------------------------------------------
-
         self._assign_chunk_ids()
-
         return new_chunks
+
+    def _source_files(self):
+        if self.folder.is_file():
+            return [self.folder]
+
+        files = []
+        root = self.folder.resolve()
+        for directory, subdirectories, filenames in os.walk(root):
+            directory_path = Path(directory)
+            ignore_specs = []
+            ancestors = {
+                root,
+                directory_path,
+                *(
+                    parent
+                    for parent in directory_path.parents
+                    if root in parent.parents
+                ),
+            }
+            for parent in sorted(ancestors, key=lambda item: len(item.parts)):
+                ignore_file = parent / ".gitignore"
+                if ignore_file.is_file():
+                    patterns = ignore_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    ignore_specs.append((parent, GitIgnoreSpec.from_lines(patterns)))
+
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if name not in IGNORED_SOURCE_DIRS
+                and not self._ignored_by_specs(
+                    directory_path / name, is_directory=True, specs=ignore_specs
+                )
+            ]
+            for filename in filenames:
+                path = directory_path / filename
+                if any(
+                    fnmatch.fnmatch(filename, pattern) for pattern in self.globs
+                ) and not self._ignored_by_specs(path, specs=ignore_specs):
+                    files.append(path)
+        return sorted(files)
+
+    @staticmethod
+    def _ignored_by_specs(path, is_directory=False, specs=()):
+        ignored = False
+        for base, spec in specs:
+            relative_path = path.relative_to(base).as_posix()
+            if is_directory:
+                relative_path += "/"
+            check = spec.check_file(relative_path)
+            if check.include is not None:
+                ignored = check.include
+        return ignored
 
     # --------------------------------------------------
     # Assign chunk IDs and neighbours

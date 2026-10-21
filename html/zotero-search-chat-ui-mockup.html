@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zotero Search — Chat UI Options Mockup</title>
+<style>
+  :root {
+    --bg: #0e1117;
+    --panel: #262730;
+    --card: #1a1c24;
+    --accent: #ff4b4b;
+    --streamlit-red: #ff4b4b;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+    --user: #2b3a55;
+    --bot: #1f2530;
+    --code: #7ee787;
+    --border: #3a3f4b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
+  h1 { font-size: 1.3rem; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: .85rem; margin-bottom: 16px; }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+  .tab { padding: 8px 16px; border-radius: 8px 8px 0 0; background: var(--panel); cursor: pointer; font-size: .9rem; border: 1px solid var(--border); border-bottom: none; }
+  .tab.active { background: var(--card); font-weight: 600; box-shadow: inset 0 2px 0 var(--accent); }
+  .pane { display: none; background: var(--card); border: 1px solid var(--border); border-radius: 0 10px 10px 10px; padding: 16px; }
+  .pane.active { display: block; }
+
+  /* Streamlit-like elements */
+  .st-app { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .st-header { background: var(--panel); padding: 8px 14px; font-size: .8rem; color: var(--muted); display: flex; gap: 16px; align-items: center; }
+  .st-header b { color: var(--text); }
+  .st-tabs { display: flex; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .st-tab { padding: 10px 18px; font-size: .85rem; color: var(--muted); cursor: default; }
+  .st-tab.on { color: var(--text); font-weight: 600; border-bottom: 2px solid var(--accent); }
+  .st-body { padding: 14px; display: flex; gap: 14px; flex-wrap: wrap; }
+  .st-body > div { flex: 1; min-width: 260px; }
+  label { display: block; font-size: .75rem; color: var(--muted); margin-bottom: 4px; }
+  .st-input { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: .85rem; color: var(--text); margin-bottom: 10px; }
+  .st-btn { background: var(--accent); color: #fff; border: none; border-radius: 6px; padding: 7px 18px; font-size: .85rem; font-weight: 600; margin-top: 4px; }
+  .st-btn.secondary { background: transparent; border: 1px solid var(--border); color: var(--text); }
+
+  .result { border: 1px solid var(--border); border-left: 3px solid #5865f2; border-radius: 6px; padding: 10px; margin-bottom: 10px; font-size: .8rem; }
+  .result .meta { color: var(--muted); font-size: .72rem; margin-bottom: 6px; }
+  .result .score { float: right; color: var(--accent); font-weight: 600; }
+  .result code { background: var(--panel); padding: 1px 5px; border-radius: 4px; font-size: .75rem; color: var(--code); }
+  .hint { background: var(--panel); border: 1px dashed var(--border); border-radius: 6px; padding: 8px 10px; color: var(--muted); font-size: .75rem; margin-bottom: 12px; }
+  .hint b { color: var(--text); }
+
+  /* Chat */
+  .chat { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .msg { border-radius: 12px; padding: 10px 14px; font-size: .85rem; line-height: 1.5; max-width: 92%; }
+  .msg.user { background: var(--user); align-self: flex-end; border-bottom-right-radius: 2px; }
+  .msg.bot { background: var(--bot); align-self: flex-start; border-bottom-left-radius: 2px; border: 1px solid var(--border); }
+  .msg .who { font-size: .68rem; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .05em; }
+  .cite { display: inline-block; background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 1px 7px; font-size: .7rem; margin: 3px 4px 0 0; color: var(--code); }
+  .chat-input { display: flex; gap: 8px; margin-top: 12px; }
+  .chat-input input { flex: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-size: .85rem; color: var(--text); }
+  .chat-input button { background: var(--accent); border: none; border-radius: 8px; padding: 9px 16px; color: #fff; font-weight: 600; cursor: pointer; }
+
+  .badge { display: inline-block; font-size: .7rem; padding: 2px 8px; border-radius: 10px; margin-left: 8px; vertical-align: middle; }
+  .badge.grounded { background: #1b3a2a; color: #7ee787; border: 1px solid #2c5a3f; }
+  .badge.fallback { background: #3a2b1b; color: #f0c674; border: 1px solid #5a452c; }
+  .badge.free { background: #2b1b3a; color: #c792ea; border: 1px solid #452c5a; }
+
+  .two-col { display: flex; gap: 14px; flex-wrap: wrap; }
+  .two-col > div { flex: 1; min-width: 280px; }
+  .col-title { font-size: .8rem; font-weight: 600; margin-bottom: 8px; color: var(--text); }
+  .caption { color: var(--muted); font-size: .75rem; margin-top: 10px; line-height: 1.5; }
+  .divider { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+</style>
+</head>
+<body>
+
+<h1>Zotero Search — Chat options, with examples</h1>
+<p class="sub">Interactive mockup of the three design choices. Click the tabs to compare.</p>
+
+<div class="tabs">
+  <div class="tab active" onclick="show(0,this)">A · Chat below results</div>
+  <div class="tab" onclick="show(1,this)">B · Separate Chat tab</div>
+  <div class="tab" onclick="show(2,this)">C · Answer styles</div>
+</div>
+
+<!-- Pane A -->
+<div class="pane active">
+  <div class="st-app">
+    <div class="st-header"><b>Zotero Search</b> <span>🔍 Search tab</span></div>
+    <div class="st-tabs">
+      <div class="st-tab">Build</div>
+      <div class="st-tab on">Search</div>
+      <div class="st-tab">Chat</div>
+    </div>
+    <div class="st-body">
+      <div>
+        <label>Query</label>
+        <div class="st-input">what does prune do?</div>
+        <label>Search scope</label>
+        <div class="st-input">code · pdfs</div>
+        <button class="st-btn">Search</button>
+      </div>
+      <div>
+        <div class="result">
+          <span class="score">0.84</span>
+          <div class="meta"><b>collection.py</b> · lines 180–212 · python</div>
+          def prune(self):<br><code>removed = [p for p in self.papers if not os.path.exists(p["path"])]</code> …
+        </div>
+        <div class="result">
+          <span class="score">0.71</span>
+          <div class="meta"><b>pruning_faiss.pdf</b> · p. 4 · pdfs</div>
+          …we remove stale vectors from the index by…
+        </div>
+      </div>
+    </div>
+    <div style="padding: 0 14px 14px;">
+      <div class="hint"><b>💬 Discuss these results</b> — the chat is seeded with the query and the top-k hits above. Follow-up questions re-run scoped retrieval, so you can ask "show me that code" without retyping the query.</div>
+      <div class="chat">
+        <div class="msg user"><div class="who">You</div>why does prune rebuild the index instead of deleting vectors?</div>
+        <div class="msg bot">
+          <div class="who">Assistant <span class="badge grounded">grounded</span></div>
+          Because FAISS <code>IDMap2</code> removal is fragile after serialization — <b>collection.py:190–198</b> deletes orphaned chunk rows and rebuilds the flat index from the surviving embeddings, which is atomic and avoids dangling IDs.
+          <br><span class="cite">collection.py · lines 190–198</span><span class="cite">pruning_faiss.pdf · p. 4</span>
+        </div>
+      </div>
+      <div class="chat-input">
+        <input placeholder="Ask a follow-up about these results…">
+        <button>Send</button>
+      </div>
+    </div>
+  </div>
+  <p class="caption">Pros: zero clicks to go from search to conversation; the model always has exactly the results you're looking at. Cons: mixes two interactions on one tab; chat history resets when you run a new search.</p>
+</div>
+
+<!-- Pane B -->
+<div class="pane">
+  <div class="st-app">
+    <div class="st-header"><b>Zotero Search</b> <span>💬 Chat tab</span></div>
+    <div class="st-tabs">
+      <div class="st-tab">Build</div>
+      <div class="st-tab">Search</div>
+      <div class="st-tab on">Chat</div>
+    </div>
+    <div class="st-body" style="flex-direction:column;">
+      <div class="two-col" style="width:100%;">
+        <div>
+          <label>Chat scope (retrieval sources)</label>
+          <div class="st-input">All sources</div>
+          <label>Context chunks (k)</label>
+          <div class="st-input">8</div>
+          <label style="margin-top:10px;">Grounding mode</label>
+          <div class="st-input">Answer only from retrieved chunks</div>
+          <div class="hint" style="margin-top:12px;">Every message you send runs <code>search_collection(query, k=8)</code> behind the scenes — this is a full RAG chat, not a general assistant.</div>
+        </div>
+        <div>
+          <div class="chat">
+            <div class="msg user"><div class="who">You</div>How does the app decide which embedding model to use per source?</div>
+            <div class="msg bot">
+              <div class="who">Assistant <span class="badge grounded">grounded</span></div>
+              Each source's <code>metadata.json</code> stores the model and backend used at build time; <b>main.py</b> reads it per source and embeds the query with each model, caching embeddings per (model, backend).
+              <br><span class="cite">main.py · search_collection</span>
+            </div>
+            <div class="msg user"><div class="who">You</div>and what happens if two sources use different models?</div>
+            <div class="msg bot">
+              <div class="who">Assistant <span class="badge grounded">grounded</span></div>
+              Scores are only comparable within one model, so results are grouped per model; if dimensions mismatch, a <code>RuntimeError</code> names the offending source.
+              <br><span class="cite">main.py · line ~87</span><span class="cite">README · design notes</span>
+            </div>
+          </div>
+          <div class="chat-input">
+            <input placeholder="Ask anything about your corpus…">
+            <button>Send</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="caption">Pros: persistent history with <code>st.session_state</code>, a home for general "discuss my notes" conversations, search tab stays untouched. Cons: one extra click to ask about a specific result set (unless combined with option A's small follow-up box).</p>
+</div>
+
+<!-- Pane C -->
+<div class="pane">
+  <p style="font-size:.85rem; margin-bottom:12px;">Same question — <b>"does the code handle a chunk with no heading?"</b> — answered in the three grounding styles:</p>
+  <div class="two-col">
+    <div>
+      <div class="col-title">1 · RAG-grounded + citations</div>
+      <div class="msg bot" style="max-width:100%;">
+        <div class="who">Assistant <span class="badge grounded">grounded</span></div>
+        Yes. <b>text_chunkers.py</b> <code>chunk_markdown</code> keeps the text before the first <code>#</code> heading as a preamble chunk named <code>"(preamble)"</code>, so it is never dropped.
+        <br><span class="cite">text_chunkers.py · chunk_markdown</span>
+      </div>
+      <p class="caption">Refuses to answer if retrieval finds nothing relevant: <i>"No relevant chunks found — try building the notes source."</i> Never invents.</p>
+    </div>
+    <div>
+      <div class="col-title">2 · Grounded with fallback</div>
+      <div class="msg bot" style="max-width:100%;">
+        <div class="who">Assistant <span class="badge fallback">fallback</span></div>
+        I found no chunk covering this in your corpus, so this is a general answer: most markdown splitters would either drop the preamble or attach it to the first heading — in your code it's kept as <code>"(preamble)"</code>.
+        <br><span class="cite">general knowledge · not from corpus</span>
+      </div>
+      <p class="caption">Useful when the corpus is thin, but you must trust the badge to know what's verified.</p>
+    </div>
+    <div>
+      <div class="col-title">3 · Free chat (results on demand)</div>
+      <div class="msg bot" style="max-width:100%;">
+        <div class="who">Assistant <span class="badge free">free</span></div>
+        Generally, a chunker should handle heading-less text by creating a preamble chunk. Want me to check how <i>your</i> project does it? I'll search your <b>code</b> source if you ask.
+      </div>
+      <p class="caption">Feels most natural, but answers aren't tied to your actual files — worst fit for a tool whose value is your own corpus.</p>
+    </div>
+  </div>
+  <hr class="divider">
+  <p class="caption" style="font-size:.8rem;"><b>My recommendation:</b> Option A's follow-up box + Chat tab (the "Both" choice), with <b>style 1</b> (grounded + citations) as the default and a toggle for style 2. It reuses your existing <code>search_collection</code> and your planned citations (file · lines · heading) — and it pairs naturally with <code>explain.py</code>: same prompt template, just interactive.</p>
+</div>
+
+<script>
+  function show(i, el) {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    el.classList.add('active');
+    document.querySelectorAll('.pane').forEach((p, j) => p.classList.toggle('active', i === j));
+  }
+</script>
+</body>
+</html>

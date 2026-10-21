@@ -1,79 +1,101 @@
-from zotero_search.embedder import Embedder
-from zotero_search.vector_index import VectorIndex
-
 import json
 from pathlib import Path
 
+from zotero_search.embedder import Embedder
+from zotero_search.vector_index import VectorIndex
+from zotero_search.build import SOURCES
+
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
+COLLECTION_ROOT = Path("collection")
 
 
-def collection_exists(path="collection"):
+def source_dir(source):
+    """Per-source collection dir, falling back to the pre-migration layout."""
+    per_source = COLLECTION_ROOT / source
+    if (per_source / "chunks.json").exists():
+        return per_source
+    # Legacy: pdfs used to live directly in collection/
+    if source == "pdfs" and (COLLECTION_ROOT / "chunks.json").exists():
+        return COLLECTION_ROOT
+    return per_source
+
+
+def collection_exists(source):
+    d = source_dir(source)
     return all(
-        __import__("pathlib").Path(path).joinpath(name).exists()
-        for name in ("chunks.json", "papers.json", "index.faiss")
+        (d / name).exists() for name in ("chunks.json", "papers.json", "index.faiss")
     )
 
 
-def load_chunks(path):
+def list_collections():
+    """Return searchable collection IDs mapped to their display names."""
+    collections = {}
+    if COLLECTION_ROOT.exists():
+        for directory in COLLECTION_ROOT.iterdir():
+            if not directory.is_dir() or not collection_exists(directory.name):
+                continue
+            metadata_path = directory / "metadata.json"
+            metadata = load_json(metadata_path) if metadata_path.exists() else {}
+            collections[directory.name] = metadata.get(
+                "collection_name", directory.name
+            )
 
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    # Include indexes created before collections were stored by custom name.
+    for source in SOURCES:
+        if collection_exists(source):
+            collections.setdefault(source, source)
+    return collections
 
 
 def load_json(path):
-
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def resolve_embedding_model(path="collection/metadata.json"):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            metadata = json.load(f)
-    except FileNotFoundError:
-        return DEFAULT_EMBEDDING_MODEL
-
-    return metadata.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
-
-def resolve_embedding_model_and_backend():
-    metadata_path = Path("collection") / "metadata.json"
+def resolve_model_and_backend(source):
+    metadata_path = source_dir(source) / "metadata.json"
     if metadata_path.exists():
-        with open(metadata_path) as f:
-            metadata = json.load(f)
-        return metadata.get("embedding_model", "BAAI/bge-small-en-v1.5"), \
-               metadata.get("backend", "local")
+        metadata = load_json(metadata_path)
+        return (
+            metadata.get("embedding_model", DEFAULT_EMBEDDING_MODEL),
+            metadata.get("backend", "local"),
+        )
     return "BAAI/bge-small-en-v1.5", "local"
 
 
-def search_collection(query, k=5):
-    if not collection_exists():
+def _search_one(query, query_embeddings, source, k):
+    """Search a single source. Returns result dicts or [] if not indexed."""
+    if not collection_exists(source):
         return []
 
-    try:
-        chunks = load_chunks("collection/chunks.json")
-        papers = load_json("collection/papers.json")
-    except FileNotFoundError:
-        return []
-
+    d = source_dir(source)
+    chunks = load_json(d / "chunks.json")
+    papers = load_json(d / "papers.json")
     papers_by_id = {paper["paper_id"]: paper for paper in papers}
 
-    model_name, backend = resolve_embedding_model_and_backend()
-    embedder = Embedder(model_name=model_name, backend=backend)
-    index = VectorIndex()
-    index.load("collection/index.faiss")
+    model_name, backend = resolve_model_and_backend(source)
+    key = (model_name, backend)
+    if key not in query_embeddings:
+        embedder = Embedder(model_name=model_name, backend=backend)
+        query_embeddings[key] = embedder.encode([query])
+    query_embedding = query_embeddings[key]
 
-    query_embedding = embedder.encode([query])
+    index = VectorIndex()
+    index.load(d / "index.faiss")
 
     try:
         scores, indices = index.search(query_embedding, k=k)
     except AssertionError as exc:
         raise RuntimeError(
-            "Embedding dimension mismatch. The collection was probably built with a different model "
-            f"than '{model_name}'. Rebuild the collection or update collection/metadata.json."
+            f"Embedding dimension mismatch for source '{source}'. The index was "
+            f"probably built with a different model than '{model_name}'. "
+            f"Rebuild that source."
         ) from exc
 
     results = []
     for score, chunk_id in zip(scores[0], indices[0]):
+        if chunk_id < 0 or chunk_id >= len(chunks):  # FAISS pads with -1
+            continue
         chunk = chunks[chunk_id]
         paper = papers_by_id[chunk["paper_id"]]
         results.append(
@@ -81,49 +103,78 @@ def search_collection(query, k=5):
                 "score": float(score),
                 "paper": paper["name"],
                 "paper_id": chunk["paper_id"],
-                "pages": chunk["pages"],
+                "pages": chunk.get("pages"),
                 "text": chunk["text"],
-                "path": paper.get("path")
+                "path": paper.get("path"),
+                "folder": chunk.get("folder", source),
+                "filetype": chunk.get("filetype", ""),
+                "lines": chunk.get("lines"),
+                "heading": chunk.get("heading"),
+                "source": source,
             }
         )
-
     return results
 
+
+def search_collection(query, k=5, sources=None):
+    """Search one or more sources. sources=None searches everything indexed."""
+    if sources is None:
+        sources = list_collections()
+    elif isinstance(sources, str):
+        sources = [sources]
+
+    # Cache query embeddings per (model, backend) so multi-source search
+    # with a shared model embeds the query only once.
+    query_embeddings = {}
+
+    results = []
+    for source in sources:
+        try:
+            results.extend(_search_one(query, query_embeddings, source, k))
+        except RuntimeError:
+            raise
+        except Exception as exc:  # unindexed/corrupt source: skip, don't crash
+            print(f"Skipping source '{source}': {exc}")
+            continue
+
+    # Merge across sources, best score first.
+    # NOTE: scores are only comparable between sources using the SAME model.
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:k]
+
+
 def main():
-    model_name, backend = resolve_embedding_model_and_backend()
-
-    chunks = load_chunks("collection/chunks.json")
-    papers = load_json("collection/papers.json")
-    papers_by_id = {paper["paper_id"]: paper for paper in papers}
-    embedder = Embedder(model_name=model_name, backend=backend)
-
-    index = VectorIndex()
-    index.load("collection/index.faiss")
-
+    """CLI: interactive search across all indexed sources."""
     while True:
-        query = input("\nQuery: ")
-
+        query = input("\nQuery (or 'exit'): ")
         if query.lower() == "exit":
             break
 
-        query_embedding = embedder.encode([query])
+        try:
+            results = search_collection(query, k=5)
+        except RuntimeError as exc:
+            print(f"Error: {exc}")
+            continue
 
-        scores, indices = index.search(query_embedding, k=5)
+        if not results:
+            print("No results. Build a collection first.")
+            continue
 
-        for score, chunk_id in zip(scores[0], indices[0]):
-            chunk = chunks[chunk_id]
-            paper = papers_by_id[chunk["paper_id"]]
-
+        for i, r in enumerate(results, 1):
             print("=" * 80)
-            print(f"Similarity: {score:.3f}")
-            print(f"Paper: {paper['name']}")
-            print(f"Pages: {chunk['pages']}")
-            if paper.get("path"):
-                print(f"File: {Path(paper['path']).resolve()}")
+            print(f"[{i}] Similarity: {r['score']:.3f} · source: {r['source']}")
+            print(f"File: {r['path']}")
+            if r.get("pages"):
+                print(f"Pages: {r['pages']}")
+            if r.get("lines"):
+                print(f"Lines: {r['lines']}")
+            if r.get("heading"):
+                print(f"Heading: {r['heading']}")
             print()
-            print(chunk["text"])
-
+            print(r["text"][:2000])
 
 
 if __name__ == "__main__":
+    main()
+
     main()

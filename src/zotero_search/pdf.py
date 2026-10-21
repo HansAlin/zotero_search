@@ -1,5 +1,6 @@
-import pymupdf
 import re
+
+import pymupdf
 
 
 class PDF:
@@ -51,20 +52,28 @@ class PDF:
     def extract_main_text(self, blocks):
 
         searchable = []
-        started = False
+        abstract_heading = re.compile(r"\s*abstract\s*", re.IGNORECASE)
+        started = not any(abstract_heading.fullmatch(block["text"]) for block in blocks)
+        in_references = False
 
         for block in blocks:
             text = block["text"].strip()
 
             # Start at Abstract
-            if re.search(r"\babstract\b", text, re.IGNORECASE):
+            if abstract_heading.fullmatch(text):
                 started = True
 
-            # Stop at References
-            if started and re.search(
-                r"\b(references|bibliography|works cited)\b", text, re.IGNORECASE
+            # Skip references, but appendices may follow the bibliography.
+            if started and re.fullmatch(
+                r"\s*(references|bibliography|works cited)\s*", text, re.IGNORECASE
             ):
-                break
+                in_references = True
+
+            if in_references:
+                if re.search(r"(?im)^\s*(appendix|appendices)\b", text):
+                    in_references = False
+                else:
+                    continue
 
             if started:
                 searchable.append(block)
