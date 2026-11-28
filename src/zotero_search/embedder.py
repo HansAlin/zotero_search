@@ -15,6 +15,10 @@ try:
 except ImportError:
     Mistral = None
 
+# Texts per embeddings.create() call for API backends — avoids one HTTP
+# request per chunk when building large collections.
+API_BATCH_SIZE = 64
+
 
 class Embedder:
     def __init__(self, backend=None, model_name="BAAI/bge-large-en-v1.5"):
@@ -23,6 +27,7 @@ class Embedder:
 
         if self.backend == "local":
             from sentence_transformers import SentenceTransformer
+
             self.model = SentenceTransformer(model_name)
 
         elif self.backend == "mistral":
@@ -37,8 +42,7 @@ class Embedder:
             self.client = OpenAI(
                 api_key=os.environ["NEBIUS_API_KEY"],
                 base_url=os.environ.get(
-                    "NEBIUS_BASE_URL",
-                    "https://api.studio.nebius.com/v1"
+                    "NEBIUS_BASE_URL", "https://api.studio.nebius.com/v1"
                 ),
             )
             self.model_name = model_name
@@ -49,8 +53,7 @@ class Embedder:
             self.client = OpenAI(
                 api_key=os.environ["GREENPT_API_KEY"],
                 base_url=os.environ.get(
-                    "GREENPT_BASE_URL",
-                    "https://api.greenpt.ai/v1"
+                    "GREENPT_BASE_URL", "https://api.greenpt.ai/v1"
                 ),
             )
             self.model_name = model_name
@@ -63,7 +66,7 @@ class Embedder:
             texts = [chunk["text"] for chunk in chunks_or_texts]
         else:
             texts = list(chunks_or_texts)
-            
+
         if self.backend == "local":
             embeddings = self.model.encode(
                 texts,
@@ -73,27 +76,26 @@ class Embedder:
             return np.asarray(embeddings, dtype="float32")
 
         if self.backend == "mistral":
-            resp = self.client.embeddings.create(
-                model=self.model_name,
-                inputs=texts,
-            )
-            embeddings = [item.embedding for item in resp.data]
-            return np.asarray(embeddings, dtype="float32")
+            return self._create_api_embeddings(texts, input_key="inputs")
 
-        if self.backend == "nebius":
-            resp = self.client.embeddings.create(
-                model=self.model_name,
-                input=texts,
-            )
-            embeddings = [item.embedding for item in resp.data]
-            return np.asarray(embeddings, dtype="float32")
-
-        if self.backend == "greenpt":
-            resp = self.client.embeddings.create(
-                model=self.model_name,
-                input=texts,
-            )
-            embeddings = [item.embedding for item in resp.data]
-            return np.asarray(embeddings, dtype="float32")
+        if self.backend in ("nebius", "greenpt"):
+            return self._create_api_embeddings(texts, input_key="input")
 
         raise ValueError(f"Unsupported backend: {self.backend}")
+
+    def _create_api_embeddings(self, texts, input_key):
+        """Call the OpenAI-compatible embeddings endpoint in batches.
+
+        Responses are L2-normalized to match the local backend
+        (``normalize_embeddings=True``): the FAISS index is IndexFlatIP, so
+        inner product equals cosine similarity only for unit-length vectors.
+        """
+        embeddings = []
+        for start in range(0, len(texts), API_BATCH_SIZE):
+            batch = texts[start : start + API_BATCH_SIZE]
+            kwargs = {input_key: batch}
+            resp = self.client.embeddings.create(model=self.model_name, **kwargs)
+            embeddings.extend(item.embedding for item in resp.data)
+        vectors = np.asarray(embeddings, dtype="float32")
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        return vectors / np.maximum(norms, 1e-12)

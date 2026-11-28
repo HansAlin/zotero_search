@@ -32,6 +32,12 @@ class VectorIndex:
 
         embeddings = np.asarray(embeddings, dtype="float32")
 
+        if embeddings.ndim != 2 or embeddings.shape[1] != self.index.d:
+            raise ValueError(
+                f"Index expects {self.index.d}-dimensional embeddings, "
+                f"received shape {embeddings.shape}"
+            )
+
         self.index.add(embeddings)
 
     def remove(self, positions):

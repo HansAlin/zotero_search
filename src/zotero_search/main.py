@@ -28,7 +28,12 @@ def collection_exists(source):
 
 
 def list_collections():
-    """Return searchable collection IDs mapped to their display names."""
+    """Return searchable collection IDs mapped to display names.
+
+    Display names carry the embedder used ("name · backend · model") so the
+    Build/Search/Chat UIs show which index was built with which embedder.
+    The IDs (keys) stay bare and are what scoping/session state store.
+    """
     collections = {}
     if COLLECTION_ROOT.exists():
         for directory in COLLECTION_ROOT.iterdir():
@@ -36,9 +41,10 @@ def list_collections():
                 continue
             metadata_path = directory / "metadata.json"
             metadata = load_json(metadata_path) if metadata_path.exists() else {}
-            collections[directory.name] = metadata.get(
-                "collection_name", directory.name
-            )
+            name = metadata.get("collection_name", directory.name)
+            backend = metadata.get("backend", "local")
+            model = metadata.get("embedding_model", "?")
+            collections[directory.name] = f"{name} · {backend} · {model}"
 
     # Include indexes created before collections were stored by custom name.
     for source in SOURCES:

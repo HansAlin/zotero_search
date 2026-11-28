@@ -95,6 +95,18 @@ def build_collection(
         (coll_dir / "chunks.json").exists()
         and old_metadata.get("chunking_version", 1) < CHUNKING_VERSION
     )
+    if not rebuild_required and index_path.exists():
+        existing_model = old_metadata.get("embedding_model")
+        existing_backend = old_metadata.get("backend", "local")
+        if existing_model and (existing_model, existing_backend) != (
+            model_name,
+            backend,
+        ):
+            raise ValueError(
+                f"This collection uses {existing_model} ({existing_backend}), "
+                f"but the update uses {model_name} ({backend}). "
+                "Enable 'Rebuild collection from source' to replace the index."
+            )
 
     collection = Collection(data_path, source=source, globs=src["globs"])
     if (coll_dir / "chunks.json").exists() and not rebuild_required:
@@ -102,26 +114,37 @@ def build_collection(
 
     removed_paper_ids, removed_chunk_positions = collection.prune(data_path)
 
-    index = VectorIndex()
-    if removed_paper_ids and index_path.exists():
-        index.load(index_path)
-        index.remove(removed_chunk_positions)
-        index.save(index_path)
-
     new_chunks = collection.build()
 
     embedder = Embedder(model_name=model_name, backend=backend)
     if new_chunks:
         new_embeddings = embedder.encode(new_chunks)
+        index = VectorIndex()
 
         if rebuild_required or not index_path.exists():
             index.build(new_embeddings)
         else:
             index.load(index_path)
+            if index.index.d != new_embeddings.shape[1]:
+                raise ValueError(
+                    f"This collection's index expects {index.index.d}-dimensional "
+                    f"embeddings, but the selected model produces "
+                    f"{new_embeddings.shape[1]}. Enable 'Rebuild collection from "
+                    "source' to replace the index."
+                )
+            index.remove(removed_chunk_positions)
             index.add(new_embeddings)
 
         collection.save(coll_dir)
         index.save(index_path)
+    elif removed_paper_ids and index_path.exists():
+        index = VectorIndex()
+        index.load(index_path)
+        index.remove(removed_chunk_positions)
+        index.save(index_path)
+
+    if removed_paper_ids and not new_chunks:
+        collection.save(coll_dir)
 
     metadata = old_metadata
     metadata.update(
@@ -130,8 +153,6 @@ def build_collection(
             "collection_id": collection_id,
             "collection_name": collection_name,
             "data_dir": str(data_path),
-            "embedding_model": embedder.model_name,
-            "backend": backend,
             "normalized": True,
             "num_papers": len(collection.papers),
             "num_chunks": len(collection.chunks),
@@ -139,6 +160,8 @@ def build_collection(
         }
     )
     if new_chunks:
+        metadata["embedding_model"] = embedder.model_name
+        metadata["backend"] = backend
         metadata["embedding_dimension"] = int(new_embeddings.shape[1])
 
     with open(coll_dir / "metadata.json", "w", encoding="utf-8") as f:
