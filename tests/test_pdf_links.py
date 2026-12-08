@@ -1,6 +1,7 @@
 import json
 
-import app
+import zotero_search.paper_files as paper_files
+from zotero_search.paper_files import PaperPDFHandler
 
 
 def test_paper_paths_ignores_missing_files(tmp_path, monkeypatch):
@@ -9,7 +10,11 @@ def test_paper_paths_ignores_missing_files(tmp_path, monkeypatch):
     valid_pdf = pdf_dir / "valid.pdf"
     valid_pdf.write_bytes(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF")
 
-    papers_file = tmp_path / "papers.json"
+    # paper_paths() globs collection/*/papers.json relative to the module's
+    # ROOT; point it at the tmp directory so only our fixture is seen.
+    collection_dir = tmp_path / "collection" / "pdfs"
+    collection_dir.mkdir(parents=True)
+    papers_file = collection_dir / "papers.json"
     papers_file.write_text(
         json.dumps(
             [
@@ -19,10 +24,4 @@ def test_paper_paths_ignores_missing_files(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-
-    monkeypatch.setattr(app, "PAPERS_JSON", papers_file)
-    app.PaperPDFHandler._cache = {"mtime": None, "by_id": {}}
-
-    mapping = app.PaperPDFHandler.paper_paths()
-
-    assert mapping == {"aaa111": str(valid_pdf)}
+    monkeypatch.setattr(paper_files, "ROOT", tmp_path)

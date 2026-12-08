@@ -17,6 +17,7 @@ embedding backends are configured in this project.
 
 import json
 import os
+import re
 from pathlib import Path
 import urllib.request
 
@@ -47,6 +48,19 @@ HISTORY_TURNS = 6  # previous messages fed back to the model
 # headroom for the answer and history.
 FULL_READ_CHAR_BUDGETS = {"ollama": 40_000, "greenpt": 2_000_000}
 
+# Per-model budgets (~4 chars/token) for models listed in the chat UI.
+# Falls back to FULL_READ_CHAR_BUDGETS[backend] for unlisted models.
+MODEL_CONTEXT_CHARS = {
+    "qwen2.5:3b-instruct": 40_000,
+    # 1M-token windows ≈ 4M chars at ~4 chars/token. Budget 3M chars
+    # (≈750k tokens) so the answer plus chat history still fit with
+    # headroom; larger collections fall back to excerpt mode.
+    "glm-5.3-flash": 3_000_000,
+    "glm-5.3": 3_000_000,
+    "deepseek-v4.1-flash-1017": 3_000_000,
+    "kimi-k3.1-pro": 3_000_000,
+}
+
 SYSTEM_PROMPT = (
     "You answer questions about the list of context chunks: papers "
     "(PDFs), source code, and notes. Answer ONLY from the numbered context "
@@ -59,6 +73,21 @@ SYSTEM_PROMPT = (
     "it to know what exists in the collections, but statements about file "
     "content still require a cited chunk or an explicit 'not in the context'."
 )
+
+
+# Chunk-number citations like [1], [2, 3], [4-6] — mirrors app.py's
+# CITATION_MARKER. Not followed by "(" so [text](url) links stay intact.
+_CITATION_MARKER = re.compile(r"\[(\d{1,2}(?:\s*[,;-]\s*\d{1,2})*)\](?!\()")
+
+
+def _strip_citations(text):
+    """Remove [N] chunk citations from older turns before sending history.
+
+    Context chunks renumber on every message, so a "[3]" from a previous
+    turn points at a different chunk in the new context block — stale
+    markers in history invite the model to mix up citations.
+    """
+    return _CITATION_MARKER.sub("", text or "")
 
 
 def _model(backend):
@@ -91,6 +120,84 @@ def _dedup(results):
             seen.add(key)
             out.append(r)
     return out
+
+
+# Spans closer than this merge into one; chunk boundaries leave small
+# gaps (a few lines) but a far-apart hit stays a separate citation.
+_MERGE_LINE_GAP = 10
+
+
+def _merge_line_span(lines_list):
+    """Merge a list of "start-end" / "start" line spans into ranges.
+
+    Overlapping, adjacent or near-adjacent chunks of the same file
+    collapse into minimal covering spans, so citations read
+    "README.md · lines 2-86" instead of dozens of overlapping fragments.
+    Spans separated by more than ``_MERGE_LINE_GAP`` lines stay apart.
+    """
+    spans = []
+    for lines in lines_list or []:
+        match = re.match(r"\s*(\d+)(?:\s*[-–]\s*(\d+))?", str(lines or ""))
+        if not match:
+            continue
+        start = int(match.group(1))
+        end = int(match.group(2) or match.group(1))
+        spans.append((start, end))
+    if not spans:
+        return None
+    spans.sort()
+    merged = [list(spans[0])]
+    for start, end in spans[1:]:
+        if start <= merged[-1][1] + _MERGE_LINE_GAP:  # overlap or small gap
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    if len(merged) == 1:
+        start, end = merged[0]
+        return str(start) if start == end else f"{start}-{end}"
+    return " & ".join(f"{s}-{e}" if s != e else str(s) for s, e in merged)
+
+
+def _condense_citations(results, limit=None):
+    """Collapse results into one entry per (paper, merged span).
+
+    Deep-read results are one per chunk and chunking deliberately
+    overlaps, so the citation list otherwise repeats the same file with
+    dozens of overlapping line spans. This keeps one representative
+    (the longest text, so citations stay informative) per file/span-group
+    and records which 1-indexed context chunk numbers each entry covers
+    (``chunk_numbers``) so inline [N] citations still resolve.
+    """
+    grouped = {}
+    order = []
+    for number, r in enumerate(results, start=1):
+        key = (r.get("paper_id"), r.get("folder") or "pdfs")
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append((number, r))
+    condensed = []
+    for key in order:
+        group = grouped[key]
+        lines = _merge_line_span([r.get("lines") for _, r in group])
+        # Representative: longest chunk text keeps the citation useful.
+        best = max((r for _, r in group), key=lambda r: len(r.get("text", "")))
+        entry = dict(best)
+        if lines:
+            entry["lines"] = lines
+        # PDFs: merge cited pages into one contiguous label span.
+        if (entry.get("folder") or "pdfs") == "pdfs":
+            all_pages = sorted({p for _, r in group for p in (r.get("pages") or [])})
+            if all_pages:
+                entry["pages"] = (
+                    [all_pages[0], all_pages[-1]]
+                    if all_pages[-1] - all_pages[0] > 1
+                    else [all_pages[0]]
+                )
+        entry["citation_count"] = len(group)
+        entry["chunk_numbers"] = [n for n, _ in group]
+        condensed.append(entry)
+    return condensed[:limit] if limit else condensed
 
 
 def _context_block(results):
@@ -313,6 +420,7 @@ def chat_answer(
         budget = (
             full_context_chars
             or int(os.environ.get("ZS_FULL_CONTEXT_CHARS", 0))
+            or (MODEL_CONTEXT_CHARS.get(model) if model else None)
             or FULL_READ_CHAR_BUDGETS.get(backend, 40_000)
         )
         full_read, skipped = _load_full_chunks(source_ids, budget)
@@ -402,7 +510,9 @@ def chat_answer(
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for msg in (history or [])[-HISTORY_TURNS:]:
         if msg.get("role") in ("user", "assistant"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
+            content = _strip_citations(msg["content"])
+            if content:
+                messages.append({"role": msg["role"], "content": content})
     messages.append(
         {
             "role": "user",
@@ -422,4 +532,10 @@ def chat_answer(
         answer = _CALLERS[backend](messages, model=model)
     except KeyError:
         raise RuntimeError(f"Unknown chat backend: {backend!r}") from None
+
+    # Chunk text still backs the answer, but citations collapse to one
+    # entry per file: without this, deep reads list every overlapping
+    # chunk of the same document, and retrieval mode can surface
+    # several overlapping chunks of one file among the top-k hits.
+    results = _condense_citations(results)
     return {"answer": answer, "results": results, "deep_read": deep_read}

@@ -20,7 +20,22 @@ import streamlit as st
 from zotero_search.build import SOURCES, build_collection, suggest_collection_name
 from zotero_search.collection import Collection
 from zotero_search.groups import builtin_groups, delete_group, load_groups, save_group
-from zotero_search.main import list_collections, search_collection
+from zotero_search.main import (
+    list_collections,
+    resolve_model_and_backend,
+    search_collection,
+    source_dir,
+)
+from zotero_search.paper_files import PaperPDFHandler, start_pdf_server
+from zotero_search.result_display import (
+    CITATION_MARKER,
+    render_citations,
+    render_chat_reply,
+    render_result,
+    resolve_answer_links,
+    resolve_inline_citations,
+)
+from zotero_search.chat_scope import _char_label, _collection_chars
 
 try:
     from zotero_search.explain import explain_results
@@ -35,368 +50,6 @@ try:
     HAS_CHAT = True
 except ImportError:
     HAS_CHAT = False
-
-
-# Per-source collections live in collection/<source>/
-def papers_json_path():
-    pdfs = ROOT / "collection" / "pdfs" / "papers.json"
-    if pdfs.exists():
-        return pdfs
-    return ROOT / "collection" / "papers.json"  # pre-migration layout
-
-
-class PaperPDFHandler(SimpleHTTPRequestHandler):
-    """Serve only source files explicitly listed in built collections.
-
-    Files are looked up by paper_id so paths never come from request input.
-    """
-
-    _cache = {"mtime": None, "by_id": {}}
-
-    def handle(self):
-        try:
-            super().handle()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    @classmethod
-    def paper_paths(cls):
-        papers_files = list((ROOT / "collection").glob("*/papers.json"))
-        legacy_papers = ROOT / "collection" / "papers.json"
-        if legacy_papers.exists():
-            papers_files.append(legacy_papers)
-        fingerprint = tuple(
-            (str(path), path.stat().st_mtime_ns)
-            for path in papers_files
-            if path.exists()
-        )
-        if cls._cache["mtime"] != fingerprint:
-            by_id = {}
-            for papers_json in papers_files:
-                try:
-                    with open(papers_json, encoding="utf-8") as f:
-                        papers = json.load(f)
-                except (OSError, json.JSONDecodeError):
-                    continue
-                for paper in papers:
-                    path = Path(paper["path"])
-                    if not path.is_absolute():
-                        path = ROOT / path
-                    if os.path.isfile(path):
-                        by_id[paper["paper_id"]] = str(path)
-            cls._cache.update(mtime=fingerprint, by_id=by_id)
-        return cls._cache["by_id"]
-
-    def send_head(self):
-        parsed = urlparse(self.path)
-        pdf_match = re.match(r"^/paper/([0-9a-f]+)\.pdf$", parsed.path)
-        source_match = re.match(r"^/source/([0-9a-f]+)$", parsed.path)
-        match = pdf_match or source_match
-        path = match and self.paper_paths().get(match.group(1))
-        if not path or not os.path.isfile(path):
-            self.send_error(404, "File not found")
-            return None
-        if source_match:
-            source_path = Path(path)
-            if source_path.suffix.lower() == ".pdf":
-                self.send_error(404, "Text source not found")
-                return None
-            try:
-                content = source_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                self.send_error(404, "File not found")
-                return None
-            line_number = parse_qs(parsed.query).get("line", ["1"])[0]
-            try:
-                target_line = max(1, int(line_number))
-            except ValueError:
-                target_line = 1
-            rendered_lines = []
-            for number, line in enumerate(content.splitlines(), start=1):
-                current = ' class="target"' if number == target_line else ""
-                rendered_lines.append(
-                    f'<div id="L{number}"{current}>'
-                    f'<a href="#L{number}">{number:>5}</a> '
-                    f"<code>{html.escape(line)}</code></div>"
-                )
-            title = html.escape(source_path.name)
-            document = (
-                '<!doctype html><meta charset="utf-8">'
-                f"<title>{title}</title><style>"
-                "body{margin:0;background:#f5f5f2;color:#222;font:14px monospace}"
-                "header{position:sticky;top:0;padding:12px 20px;background:#fff;"
-                "border-bottom:1px solid #ccc}main{padding:12px 0}"
-                "div{display:flex;min-height:1.5em;padding:0 16px}"
-                "a{width:5em;flex:none;text-align:right;padding-right:1em;"
-                "color:#777;text-decoration:none}code{white-space:pre-wrap}"
-                ".target{background:#fff2a8}"
-                "</style><header>"
-                f"<strong>{title}</strong> · line {target_line}</header><main>"
-                f"{''.join(rendered_lines)}</main>"
-                f"<script>location.hash='L{target_line}'</script>"
-            )
-            body = document.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            return BytesIO(body)
-        self.send_response(200)
-        self.send_header(
-            "Content-Type", "application/pdf" if pdf_match else "text/plain"
-        )
-        self.send_header("Content-Length", str(os.path.getsize(path)))
-        self.end_headers()
-        return open(path, "rb")
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        open_match = re.fullmatch(r"/open/([0-9a-f]+)", parsed.path)
-        if not open_match:
-            return super().do_GET()
-
-        path = self.paper_paths().get(open_match.group(1))
-        if not path or not os.path.isfile(path) or Path(path).suffix.lower() == ".pdf":
-            self.send_error(404, "Source file not found")
-            return
-
-        try:
-            target_line = max(1, int(parse_qs(parsed.query).get("line", ["1"])[0]))
-        except ValueError:
-            target_line = 1
-
-        try:
-            subprocess.Popen(
-                ["code", "--reuse-window", "--goto", f"{path}:{target_line}"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            message = html.escape(str(exc))
-            self._send_html(
-                500,
-                "Could not open VS Code",
-                f"<p>Unable to start the VS Code command-line launcher: {message}</p>",
-            )
-            return
-
-        self.send_response(204)
-        self.end_headers()
-
-    def _send_html(self, status, title, content):
-        body = (
-            "<!doctype html><meta charset='utf-8'>"
-            f"<title>{html.escape(title)}</title>"
-            "<body style='font:16px system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem'>"
-            f"<h1>{html.escape(title)}</h1>{content}</body>"
-        ).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
-
-
-@st.cache_resource
-def start_pdf_server():
-    """Serve result PDFs on localhost so result links open in the browser."""
-    for port in range(8502, 8512):
-        try:
-            server = ThreadingHTTPServer(("127.0.0.1", port), PaperPDFHandler)
-        except OSError:
-            continue
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        return f"http://127.0.0.1:{port}"
-    return None
-
-
-def paper_url(base_url, paper_id, page=None):
-    url = f"{base_url}/paper/{paper_id}.pdf"
-    if page:
-        url += f"#page={int(page)}"
-    return url
-
-
-def source_url(base_url, paper_id, lines=None):
-    try:
-        line = int(str(lines).split("-", 1)[0]) if lines else 1
-    except ValueError:
-        line = 1
-    return f"{base_url}/source/{paper_id}?line={max(1, line)}"
-
-
-def source_open_url(base_url, paper_id, lines=None):
-    try:
-        line = int(str(lines).split("-", 1)[0]) if lines else 1
-    except ValueError:
-        line = 1
-    return f"{base_url}/open/{paper_id}?line={max(1, line)}"
-
-
-def resolve_answer_links(answer, results):
-    """Replace placeholder Markdown links with matching retrieved sources."""
-    link_pattern = re.compile(r"\[([^\]]+)\]\(([^)]*)\)")
-
-    def replace_link(match):
-        label, destination = match.groups()
-        parsed = urlparse(destination)
-        is_placeholder = destination.strip() == "#" or (
-            parsed.scheme in ("http", "https")
-            and parsed.hostname in ("localhost", "127.0.0.1")
-            and parsed.path in ("", "/")
-            and not parsed.fragment
-        )
-        if not is_placeholder:
-            return match.group(0)
-
-        label_folded = label.casefold()
-        line_match = re.search(
-            r"\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?", label, re.IGNORECASE
-        )
-        target_start = int(line_match.group(1)) if line_match else None
-        target_end = (
-            int(line_match.group(2) or line_match.group(1)) if line_match else None
-        )
-        candidates = []
-        for result in results:
-            result_path = result.get("path") or result.get("paper") or ""
-            file_name = Path(result_path).name
-            if not file_name or file_name.casefold() not in label_folded:
-                continue
-            result_lines = re.match(
-                r"\s*(\d+)(?:\s*[-–]\s*(\d+))?", str(result.get("lines", ""))
-            )
-            if target_start is not None:
-                if not result_lines:
-                    continue
-                result_start = int(result_lines.group(1))
-                result_end = int(result_lines.group(2) or result_lines.group(1))
-                overlap = max(
-                    0, min(target_end, result_end) - max(target_start, result_start) + 1
-                )
-                distance = max(result_start - target_end, target_start - result_end, 0)
-                candidates.append((overlap, -distance, result))
-            else:
-                candidates.append((0, 0, result))
-
-        if not candidates:
-            matching_sources = [
-                (source_id, path)
-                for source_id, path in PaperPDFHandler.paper_paths().items()
-                if Path(path).name.casefold() in label_folded
-            ]
-            if len(matching_sources) != 1:
-                return match.group(0)
-            source_id, source_path = matching_sources[0]
-            source_path = Path(source_path)
-            result = {
-                "paper_id": source_id,
-                "path": str(source_path),
-                "folder": "pdfs"
-                if source_path.suffix.casefold() == ".pdf"
-                else "notes",
-            }
-            candidates = [((0, 0), result)]
-        else:
-            # A link may cite a different line span in the same retrieved file.
-            # Prefer an overlapping chunk, otherwise the nearest chunk in that file.
-            best_by_paper = {}
-            for overlap, negative_distance, result in candidates:
-                paper_id = result.get("paper_id")
-                rank = (overlap, negative_distance)
-                if paper_id not in best_by_paper or rank > best_by_paper[paper_id][0]:
-                    best_by_paper[paper_id] = (rank, result)
-            candidates = sorted(
-                best_by_paper.values(), key=lambda candidate: candidate[0], reverse=True
-            )
-            if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
-                return match.group(0)
-
-        result = candidates[0][1]
-        paper_id = result.get("paper_id")
-        if not paper_id or paper_id not in PaperPDFHandler.paper_paths():
-            return match.group(0)
-        if (result.get("folder") or "pdfs") == "pdfs":
-            if not PDF_BASE_URL:
-                return match.group(0)
-            pages = result.get("pages") or [1]
-            url = paper_url(PDF_BASE_URL, paper_id, pages[0])
-        else:
-            url = source_open_url(
-                PDF_BASE_URL,
-                paper_id,
-                target_start if target_start is not None else result.get("lines"),
-            )
-        safe_url = html.escape(url, quote=True)
-        if (result.get("folder") or "pdfs") == "pdfs":
-            return (
-                f'<a href="{safe_url}" target="_blank" '
-                f'rel="noopener noreferrer">{label}</a>'
-            )
-        return f'<a href="{safe_url}" data-source-open>{label}</a>'
-
-    return link_pattern.sub(replace_link, answer)
-
-
-CITATION_MARKER = re.compile(r"\[(\d{1,2}(?:\s*[,;-]\s*\d{1,2})*)\](?!\()")
-
-
-def citation_target(result):
-    """URL for a retrieved hit, or None when it cannot be linked."""
-    paper_id = result.get("paper_id")
-    if (
-        not PDF_BASE_URL
-        or not paper_id
-        or paper_id not in PaperPDFHandler.paper_paths()
-    ):
-        return None
-    if (result.get("folder") or "pdfs") == "pdfs":
-        pages = result.get("pages") or [1]
-        return paper_url(PDF_BASE_URL, paper_id, pages[0])
-    return source_open_url(PDF_BASE_URL, paper_id, result.get("lines"))
-
-
-def resolve_inline_citations(answer, results):
-    """Turn [1]-style chunk citations into links to the cited source.
-
-    ``[1]``, ``[2, 3]`` and ``[4-6]`` markers map to the 1-indexed context
-    chunks the model received. Markers pointing outside the result set, or
-    to sources that cannot be linked, are left as plain text.
-    """
-
-    def replace_marker(match):
-        for number in (int(n) for n in re.findall(r"\d{1,2}", match.group(1))):
-            if not 1 <= number <= len(results):
-                continue
-            result = results[number - 1]
-            url = citation_target(result)
-            if not url:
-                continue
-            safe_url = html.escape(url, quote=True)
-            if (result.get("folder") or "pdfs") == "pdfs":
-                attrs = ' target="_blank" rel="noopener noreferrer"'
-            else:
-                attrs = " data-source-open"
-            return f'<a href="{safe_url}"{attrs}>{match.group(0)}</a>'
-        return match.group(0)
-
-    return CITATION_MARKER.sub(replace_marker, answer)
-
-
-def render_vscode_link(label, paper_id, lines=None, code_label=False):
-    url = html.escape(source_open_url(PDF_BASE_URL, paper_id, lines), quote=True)
-    label = html.escape(label)
-    if code_label:
-        label = f"<code>{label}</code>"
-    st.markdown(
-        f'<a href="{url}" data-source-open>{label}</a>',
-        unsafe_allow_html=True,
-    )
 
 
 PDF_BASE_URL = start_pdf_server()
@@ -437,7 +90,8 @@ location_option = ["local", "mistral", "nebius", "greenpt"]
 
 # Chat provider ("local" = ollama) maps to chat model IDs.
 chat_options_by_provider = {
-    "local (ollama)": ["qwen2.5:3b-instruct"],
+    "local (ollama)": ["qwen2.5:3b-instruct",
+                       "qwen3:30b-a3b-instruct-2507-q4_K_M",],
     "greenpt": [
         "glm-5.3-flash",
         "glm-5.3",
@@ -446,106 +100,24 @@ chat_options_by_provider = {
     ],
 }
 
+# Char budget a model can deep-read in one prompt (~4 chars/token).
+# Falls back to FULL_READ_CHAR_BUDGETS[backend] for unlisted models.
+MODEL_CONTEXT_CHARS = {
+    # qwen2.5:3b-instruct fits an 8 GB GPU at 4-bit — keep deep reads small.
+    "qwen2.5:3b-instruct": 40_000,
+    "qwen3:30b-a3b-instruct-2507-q4_K_M": 28_000,
+    # greenpt long-context tier: 1M-token windows ≈ 4M chars; budget
+    # 3M chars (≈750k tokens) leaving room for answer + history.
+    "glm-5.3-flash": 3_000_000,
+    "glm-5.3": 3_000_000,
+    "deepseek-v4.1-flash-1017": 3_000_000,
+    "kimi-k3.1-pro": 3_000_000,
+
+}
+
 tab1, tab2, tab3 = st.tabs(["Build", "Search", "Chat"])
 
 
-def render_result(i, result, available_sources):
-    """Render one search hit, switching layout on the source folder."""
-    folder = result.get("folder") or "pdfs"
-    paper_id = result.get("paper_id")
-    pages = result.get("pages") or []
-
-    if folder == "pdfs":
-        # --- unchanged original PDF rendering ------------------------
-        if PDF_BASE_URL and paper_id in available_sources:
-            first_page = pages[0] if pages else 1
-            url = paper_url(PDF_BASE_URL, paper_id, first_page)
-            title = result["paper"]
-            st.markdown(f"[Result {i}: {title}]({url})")
-
-            if pages:
-                page_links = " · ".join(
-                    f"[p.{page}]({paper_url(PDF_BASE_URL, paper_id, page)})"
-                    for page in pages
-                )
-                st.markdown(page_links)
-        else:
-            st.markdown(f"### Result {i}: {html.escape(result['paper'])}")
-            st.write(f"Paper: {result['paper']}")
-            st.write(f"Pages: {pages}")
-
-    elif folder == "code":
-        file_name = Path(result.get("path", "?")).name
-        lines = result.get("lines", "?")
-        filetype = result.get("filetype", "")
-        if paper_id in available_sources:
-            render_vscode_link(
-                f"Result {i}: {file_name} · lines {lines} · {filetype}",
-                paper_id,
-                lines,
-                code_label=True,
-            )
-        else:
-            st.markdown(f"**Result {i}: `{file_name}`** · lines {lines} · `{filetype}`")
-
-    else:  # notes
-        file_name = Path(result.get("path", "?")).name
-        heading = result.get("heading", "")
-        lines = result.get("lines", "?")
-        if paper_id in available_sources:
-            render_vscode_link(
-                f"Result {i}: {file_name} — {heading} · lines {lines}",
-                paper_id,
-                lines,
-            )
-        else:
-            st.markdown(f"**Result {i}: {file_name} — {heading} · lines {lines}**")
-
-    st.write(f"Similarity: {result['score']:.3f}")
-    st.write(result["text"][:2000])
-    st.markdown("---")
-
-
-def render_citations(results, available_sources):
-    """Compact clickable citation chips below a chat message."""
-    citations = []
-    for result in results:
-        paper_id = result.get("paper_id")
-        folder = result.get("folder") or "pdfs"
-        name = Path(result.get("path") or result.get("paper") or "?").name
-        linkable = paper_id in available_sources
-        if folder == "pdfs":
-            pages = result.get("pages") or [1]
-            label = f"{name} · p.{pages[0]}"
-            url = (
-                paper_url(PDF_BASE_URL, paper_id, pages[0])
-                if linkable and PDF_BASE_URL
-                else None
-            )
-            citations.append(
-                f'<a href="{html.escape(url, quote=True)}" target="_blank">'
-                f"{html.escape(label)}</a>"
-                if url
-                else f"<code>{html.escape(label)}</code>"
-            )
-        else:
-            lines = result.get("lines", "?")
-            label = f"{name} · lines {lines}"
-            if linkable:
-                url = html.escape(
-                    source_open_url(PDF_BASE_URL, paper_id, lines), quote=True
-                )
-                citations.append(
-                    f'<a href="{url}" data-source-open>{html.escape(label)}</a>'
-                )
-            else:
-                citations.append(f"<code>{html.escape(label)}</code>")
-    st.html(
-        "<div style='display:flex;flex-wrap:wrap;gap:8px'>"
-        + " ".join(citations)
-        + "</div>",
-        unsafe_allow_javascript=True,
-    )
 
 
 def _group_label(name, members, indexed_collections):
@@ -619,6 +191,22 @@ def _manage_groups_ui(indexed_collections):
                 st.toast(f"Deleted group '{doomed}'")
 
 
+def _full_read_budget(backend_name):
+    """Resolve the deep-read char budget exactly as chat.py does."""
+    if not HAS_CHAT:
+        return None
+    from zotero_search.chat import FULL_READ_CHAR_BUDGETS
+
+    return int(
+        os.environ.get("ZS_FULL_CONTEXT_CHARS", 0)
+        or FULL_READ_CHAR_BUDGETS.get(backend_name, 40_000)
+    )
+
+
+
+
+
+
 with tab1:
     source = st.selectbox("Source", list(SOURCES.keys()))
     src_cfg = SOURCES[source]
@@ -655,7 +243,11 @@ with tab1:
 
     folder_path = st.text_input(
         "File or folder to index",
-        value=default_source_dir,
+        # value= only seeds the widget the FIRST time; afterwards the
+        # session-state key owns it (the auto-detect block above may have
+        # already written it), and passing both triggers Streamlit's
+        # "default value + Session State API" warning.
+        value=default_source_dir if folder_key not in st.session_state else None,
         key=folder_key,
         help=f"Enter one supported {source} file or a folder of files to index. "
         "Folders are scanned recursively.",
@@ -722,9 +314,21 @@ with tab2:
             for collection_id in st.session_state["search_scope"]
             if collection_id in indexed_collections
         ]
+    scope = []
+    for collection_id in indexed_sources:
+        key = f"search_collection_{collection_id}"
 
-    _group_buttons("search_scope", indexed_collections)
+        # Start from the current Search selection the first time this
+        # checkbox is shown.
+        if key not in st.session_state:
+            st.session_state[key] = (
+                collection_id in st.session_state["search_scope"]
+            )
 
+        if st.checkbox(indexed_collections[collection_id], key=key):
+            scope.append(collection_id)
+
+    st.session_state["search_scope"] = scope
     scope = st.multiselect(
         "Search scope",
         indexed_sources,
@@ -784,6 +388,18 @@ with tab2:
                         "and ask a follow-up."
                     )
 
+def _chat_scope_label(collection_id):
+    """'name · backend · model · 48.7k' with markers for mismatches."""
+    base = indexed_collections[collection_id]
+    size = _char_label(budget_annotated[collection_id])
+    if not backend_match[collection_id]:
+        # e.g. '✗ backend ldmx-papers · local · bge-large · 18.7M'
+        return f"✗ backend · {base} · {size}"
+    if not fits[collection_id]:
+        return f"✗ {base} · {size}"
+    return f"{base} · {size}"
+
+
 with tab3:
     if not HAS_CHAT:
         st.info(
@@ -793,34 +409,7 @@ with tab3:
     elif not indexed_sources:
         st.info("Nothing to chat about yet — build a source in the Build tab first.")
     else:
-        if "chat_scope" not in st.session_state:
-            st.session_state["chat_scope"] = [
-                collection_id
-                for collection_id in st.session_state.get("search_scope", [])
-                if collection_id in indexed_collections
-            ]
-        else:
-            st.session_state["chat_scope"] = [
-                collection_id
-                for collection_id in st.session_state["chat_scope"]
-                if collection_id in indexed_collections
-            ]
-
-        _group_buttons("chat_scope", indexed_collections)
-
-        chat_scope = st.multiselect(
-            "Chat retrieval scope",
-            indexed_sources,
-            format_func=lambda collection_id: indexed_collections[collection_id],
-            key="chat_scope",
-            help="Collections searched for context on every message. "
-            "Leave empty to search all indexed collections.",
-        )
-        chat_k = st.slider("Context chunks (k)", 3, 10, 8, key="chat_k")
-
-        # Deep read bypasses retrieval and inlines whole collections.
-        # greenpt models (1M ctx) handle full small collections; keep off
-        # for ollama unless the collection is tiny.
+        # --- 1. Choose the chat model FIRST --------------------------
         chat_provider = st.selectbox(
             "Chat provider",
             list(chat_options_by_provider),
@@ -828,15 +417,7 @@ with tab3:
             help="Local (ollama) runs entirely on your machine. "
             "greenpt calls the GreenPT API — set GREENPT_API_KEY in .env.",
         )
-        full_context = st.toggle(
-            "Full context (deep read)",
-            value=False,
-            help="Inline the ENTIRE indexed text of the scoped collections "
-            "instead of similarity-ranked chunks. Requires a long-context "
-            "model; skipped collections that exceed the budget are skipped "
-            "whole. Budget: greenpt ≈800k chars, ollama ≈40k chars — "
-            "override with ZS_FULL_CONTEXT_CHARS.",
-        )
+        backend_name = "ollama" if chat_provider.startswith("local") else chat_provider
         default_chat_model = {
             "local (ollama)": os.environ.get("ZS_CHAT_MODEL", "qwen2.5:3b-instruct"),
             "greenpt": os.environ.get("GREENPT_CHAT_MODEL", "glm-5.3-flash"),
@@ -852,10 +433,138 @@ with tab3:
             ),
             key="chat_model",
         )
-        backend_name = "ollama" if chat_provider.startswith("local") else chat_provider
+        # Char budget this model can ingest in one prompt (~4 chars/token).
+        model_budget = MODEL_CONTEXT_CHARS.get(
+            chat_model, _full_read_budget(backend_name)
+        )
+
+        # Deep read bypasses retrieval and inlines whole collections.
+        # Only offered when the chosen model can actually hold them.
+        full_context = st.toggle(
+            "Full context (deep read)",
+            value=False,
+            help="Inline the ENTIRE indexed text of the scoped collections "
+            "instead of similarity-ranked chunks. Long-context models only; "
+            f"'{chat_model}' can deep-read ≈{_char_label(model_budget)} of text.",
+        )
+
+        # Optionally restrict the collection list further: only
+        # collections embedded on the same backend as the chat provider
+        # (greenpt chat → greenpt embeddings, ollama chat → local).
+        # Retrieval technically works cross-backend since every collection
+        # carries its own embedder — this is a preference, not a constraint.
+        provider_backend = (
+        "local" if chat_provider.startswith("local") else chat_provider
+        )
+        collection_backends = {
+        collection_id: resolve_model_and_backend(collection_id)[1]
+        for collection_id in indexed_sources
+        }
+
+        budget_annotated = {
+            collection_id: _collection_chars(collection_id)
+            for collection_id in indexed_sources
+        }
+        fits = {
+            collection_id: budget_annotated[collection_id] <= model_budget
+            for collection_id in indexed_sources
+        }
+        backend_match = {
+            collection_id: collection_backends[collection_id] == provider_backend
+            for collection_id in indexed_sources
+        }
+
+        def _rank(collection_id):
+            """Fitting + backend-matching first, then by size."""
+            return (
+                not (fits[collection_id] and backend_match[collection_id]),
+                budget_annotated[collection_id],
+            )
+
+        usable_sources = sorted(indexed_sources, key=_rank)
+        usable_sources = [
+            collection_id for collection_id in usable_sources
+            if backend_match[collection_id]
+        ]
+        unusable = [
+            c
+            for c in indexed_sources
+            if not (fits[c] and backend_match[c])
+        ]
+        if unusable:
+            reasons = []
+            for c in unusable:
+                why = []
+                if not backend_match[c]:
+                    why.append(f"{collection_backends[c]}-embedded")
+                if not fits[c]:
+                    why.append(f"{_char_label(budget_annotated[c])} text")
+                reasons.append(f"{indexed_collections[c]} ({'+'.join(why)})")
+            st.warning(
+                f"Excluded with '{chat_model}' on '{chat_provider}': "
+                + ", ".join(reasons)
+                + (
+                    " — hidden above."
+                    if full_context
+                    else " — retrieval-only (deep read will excerpt oversized ones)."
+                ),
+                icon="ℹ️",
+            )
+        if full_context:
+            usable_sources = [
+                c for c in usable_sources if fits[c] and backend_match[c]
+            ]
+
+        if "chat_scope" not in st.session_state:
+            st.session_state["chat_scope"] = [
+                collection_id
+                for collection_id in st.session_state.get("search_scope", [])
+                if collection_id in indexed_collections
+            ]
+        else:
+            st.session_state["chat_scope"] = [
+                collection_id
+                for collection_id in st.session_state["chat_scope"]
+                if collection_id in usable_sources
+            ]
+
+        if "chat_scope" not in st.session_state:
+            previous = st.session_state.get("search_scope", [])
+            selected = [c for c in previous if c in usable_sources]
+            st.session_state["chat_scope"] = selected or list(usable_sources)
+        else:
+            st.session_state["chat_scope"] = [
+                c for c in st.session_state["chat_scope"] if c in usable_sources
+            ]
+
+        chat_scope = []
+        for collection_id in usable_sources:
+            key = f"chat_collection_{collection_id}"
+
+            if key not in st.session_state:
+                st.session_state[key] = collection_id in st.session_state["chat_scope"]
+
+            if st.checkbox(_chat_scope_label(collection_id), key=key):
+                chat_scope.append(collection_id)
+
+        st.session_state["chat_scope"] = chat_scope
+
+        if not chat_scope:
+            st.info("Select at least one collection to ask a question.")
+            
+        chat_k = st.slider("Context chunks (k)", 3, 10, 8, key="chat_k")
 
         if "chat_messages" not in st.session_state:
             st.session_state["chat_messages"] = []
+
+        # Explicit topic reset: history is useful for follow-ups, but a new
+        # question on a new topic should not carry the old context — the
+        # user decides when, via this button (same pattern as ChatGPT).
+        if st.button("🗑 New chat", help="Clear the conversation history "
+                    "and start a fresh topic."):
+            st.session_state["chat_messages"] = []
+            st.session_state.pop("chat_context_results", None)
+            st.rerun()
 
         # Context seeded from the Search tab's "Discuss these results" button
         seed = st.session_state.pop("chat_seed", None)
@@ -888,6 +597,78 @@ with tab3:
                 if msg.get("results"):
                     render_citations(msg["results"], available_sources)
 
+        # Empty scope default must respect the backend filter too:
+        # "use all" means all collections valid for this setup, not
+        # literally every indexed collection.
+        matching_sources = [
+            c for c in indexed_sources if backend_match[c]
+        ] or indexed_sources
+        default_scope = (
+            matching_sources
+            if full_context
+            else [c for c in matching_sources if fits[c]] or matching_sources
+        )
+
+        # --- Escalate the last question to a deep search -------------
+        # Default chats are fast (top-k similarity hits, same as the
+        # Search tab). When that answer is unsatisfying, re-ask the SAME
+        # question in deep-read mode in one click — the full text of the
+        # scoped collections is inlined instead of similarity excerpts.
+        last_user = next(
+            (
+                m["content"]
+                for m in reversed(st.session_state["chat_messages"])
+                if m["role"] == "user"
+            ),
+            None,
+        )
+        deep_eligible = [
+            c for c in (chat_scope or default_scope) if fits[c] and backend_match[c]
+        ]
+        if (
+            last_user
+            and not full_context
+            and deep_eligible
+            and st.button(
+                "🔍 Deep search this question",
+                help=f"Re-ask the last question with the ENTIRE text of the "
+                f"in-scope collections inlined ({_char_label(sum(_collection_chars(c) for c in deep_eligible))}) "
+                "instead of similarity-ranked chunks. Slower, but the model "
+                "reads every document end-to-end.",
+            )
+        ):
+            with st.chat_message("user"):
+                st.markdown(f"*{last_user}*  \n⬇️ deep search requested")
+            with st.chat_message("assistant"):
+                with st.spinner("Deep reading the collections and thinking…"):
+                    try:
+                        reply = chat_answer(
+                            last_user,
+                            k=chat_k,
+                            sources=deep_eligible,
+                            history=st.session_state["chat_messages"],
+                            full_context=True,
+                            backend=backend_name,
+                            model=chat_model,
+                        )
+                    except Exception as exc:
+                        reply = {
+                            "answer": f"Chat backend error: {exc}",
+                            "results": [],
+                        }
+                render_chat_reply(reply, available_sources)
+            st.session_state["chat_messages"].extend(
+                [
+                    {"role": "user", "content": last_user},
+                    {
+                        "role": "assistant",
+                        "content": reply["answer"],
+                        "results": reply["results"],
+                        "deep_read": reply.get("deep_read"),
+                    },
+                ]
+            )
+
         if prompt := st.chat_input("Ask anything about your indexed sources…"):
             st.session_state["chat_messages"].append(
                 {"role": "user", "content": prompt}
@@ -900,7 +681,11 @@ with tab3:
                         reply = chat_answer(
                             prompt,
                             k=chat_k,
-                            sources=chat_scope or None,
+                            # Empty scope: default to collections matching
+                            # the chosen model/provider, not everything.
+                            sources=(
+                                chat_scope or default_scope
+                            ),
                             history=st.session_state["chat_messages"][:-1],
                             extra_results=st.session_state.pop(
                                 "chat_context_results", None
@@ -911,30 +696,7 @@ with tab3:
                         )
                     except Exception as exc:
                         reply = {"answer": f"Chat backend error: {exc}", "results": []}
-                if reply["results"]:
-                    answer = resolve_answer_links(
-                        html.escape(reply["answer"], quote=False), reply["results"]
-                    )
-                    answer = resolve_inline_citations(answer, reply["results"])
-                    st.markdown(answer, unsafe_allow_html=True)
-                else:
-                    st.markdown(reply["answer"])
-                if reply["results"]:
-                    render_citations(reply["results"], available_sources)
-                if reply.get("deep_read"):
-                    dr = reply["deep_read"]
-                    parts = []
-                    if dr.get("inlined"):
-                        parts.append(
-                            "📖 read in full: " + ", ".join(dr["inlined"])
-                        )
-                    if dr.get("excerpted"):
-                        parts.append(
-                            "✂️ excerpts only (too large to inline): "
-                            + ", ".join(dr["excerpted"])
-                        )
-                    if parts:
-                        st.caption(" · ".join(parts))
+                render_chat_reply(reply, available_sources)
             st.session_state["chat_messages"].append(
                 {
                     "role": "assistant",
